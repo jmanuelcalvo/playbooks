@@ -1,0 +1,56 @@
+---
+- name: Validar y habilitar servicio en Linux
+  hosts: all
+  become: true
+
+  vars:
+    target_service: ""
+    enable_service: true
+    start_service: true
+
+  pre_tasks:
+    - name: Validar que se haya especificado target_service
+      ansible.builtin.assert:
+        that:
+          - target_service is defined
+          - target_service | length > 0
+        fail_msg: "Debes definir la variable 'target_service' (por ejemplo, vía Survey o Extra Vars en AAP)."
+
+    - name: Recopilar información de servicios del sistema
+      ansible.builtin.service_facts:
+
+  tasks:
+    - name: Evaluar si el servicio existe en el host
+      ansible.builtin.set_fact:
+        service_exists: >-
+          {{
+            (target_service in ansible_facts.services) or
+            ((target_service ~ '.service') in ansible_facts.services)
+          }}
+        resolved_service_name: >-
+          {{
+            target_service if (target_service in ansible_facts.services)
+            else (target_service ~ '.service')
+          }}
+
+    - name: Informar cuando el servicio no existe en el host
+      ansible.builtin.debug:
+        msg: "El servicio '{{ target_service }}' no está instalado/registrado en {{ inventory_hostname }}."
+      when: not service_exists
+
+    - name: Habilitar e iniciar el servicio si existe
+      ansible.builtin.service:
+        name: "{{ resolved_service_name | regex_replace('\\.service$', '') }}"
+        enabled: "{{ enable_service | bool }}"
+        state: "{{ 'started' if (start_service | bool) else omit }}"
+      when: service_exists
+      register: service_result
+
+    - name: Mostrar resumen del estado final del servicio
+      ansible.builtin.debug:
+        msg: >-
+          Host: {{ inventory_hostname }} |
+          Servicio: {{ resolved_service_name }} |
+          Habilitado: {{ enable_service | bool }} |
+          Cambio realizado: {{ service_result.changed | default(false) }}
+      when: service_exists
