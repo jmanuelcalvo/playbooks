@@ -10,10 +10,7 @@
 
   tasks:
     - name: Comprimir /var/log en /tmp con la fecha actual
-      ansible.builtin.shell:
-        cmd: "tar -czf {{ backup_archive }} -C {{ log_dir }} ."
-      args:
-        warn: false
+      ansible.builtin.shell: "tar -czf {{ backup_archive }} -C {{ log_dir }} ."
 
     - name: Buscar archivos regulares en /var/log
       ansible.builtin.find:
