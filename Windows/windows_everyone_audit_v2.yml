@@ -1,0 +1,35 @@
+---
+- name: Descubrir recursos compartidos SMB en Windows
+  hosts: all
+  gather_facts: false
+
+  tasks:
+
+    - name: Consultar recursos compartidos SMB
+      ansible.windows.win_powershell:
+        script: |
+          $shares = @(
+              Get-SmbShare |
+              Where-Object {
+                  $_.Special -eq $false -and
+                  $_.Path -ne $null
+              } |
+              Select-Object @{
+                  Name = 'ShareName'
+                  Expression = { $_.Name }
+              }, @{
+                  Name = 'FolderPath'
+                  Expression = { $_.Path }
+              }, Description, 
+                 CurrentUsers,
+                 Special
+          )
+
+          $Ansible.Result = $shares
+          $Ansible.Changed = $false
+
+      register: smb_shares
+
+    - name: Mostrar recursos compartidos encontrados
+      ansible.builtin.debug:
+        var: smb_shares.result
