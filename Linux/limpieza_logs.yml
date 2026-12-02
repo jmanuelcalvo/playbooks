@@ -1,0 +1,43 @@
+---
+- name: Respaldar, limpiar logs y reiniciar rsyslog en RHEL 9
+  hosts: all
+  become: true
+
+  vars:
+    log_dir: /var/log
+    backup_archive: "/tmp/var_log_backup_{{ ansible_date_time.date }}.tar.gz"
+    syslog_service: rsyslog
+
+  tasks:
+    - name: Comprimir /var/log en /tmp con la fecha actual
+      ansible.builtin.shell:
+        cmd: "tar -czf {{ backup_archive }} -C {{ log_dir }} ."
+      args:
+        warn: false
+
+    - name: Buscar archivos regulares en /var/log
+      ansible.builtin.find:
+        paths: "{{ log_dir }}"
+        file_type: file
+      register: log_files
+
+    - name: Vaciar el contenido de los archivos de log encontrados
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ item.path }}"
+        mode: preserve
+      loop: "{{ log_files.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Reiniciar servicio rsyslog en RHEL 9
+      ansible.builtin.service:
+        name: "{{ syslog_service }}"
+        state: restarted
+      register: rsyslog_restart
+      failed_when: false
+
+    - name: Mostrar estado del reinicio de rsyslog
+      ansible.builtin.debug:
+        msg: "Servicio {{ syslog_service }} reiniciado correctamente"
+      when: rsyslog_restart.changed | default(false)
