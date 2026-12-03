@@ -38,11 +38,3 @@
       name: httpd
       enabled: yes
       state: started
-
-  - name: 7. Probar que el servicio este funcionando
-    ansible.builtin.uri:
-      url: "http://{{ ansible_host}}"
-
-  - name: 8. Mostrar el URL
-    ansible.builtin.debug:
-      msg: "http://{{ ansible_host}}"
