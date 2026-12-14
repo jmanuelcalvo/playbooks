@@ -79,6 +79,38 @@
         msg: "{{ reporte.splitlines() }}"
       run_once: true
 
+    - name: Mostrar reporte en pantalla
+      ansible.builtin.debug:
+        msg: "{{ tabla }}"
+      run_once: true
+
+    - name: Armar tabla legible para pantalla
+      ansible.builtin.set_fact:
+        tabla: |
+          {% set cols = ['Servidor','ShareName','Ruta','Nivel','Miembro','Tipo','Permiso'] %}
+          {% set filas = ansible_play_hosts | map('extract', hostvars, 'hallazgos') | flatten %}
+          {% set ns = namespace(w={}) %}
+          {% for c in cols %}
+          {% set _ = ns.w.update({c: ([c] + (filas | map(attribute=c) | list)) | map('length') | max}) %}
+          {% endfor %}
+          {% set cab = namespace(t='', s='') %}
+          {% for c in cols %}
+          {% set cab.t = cab.t ~ ('%-*s' | format(ns.w[c], c)) ~ '  ' %}
+          {% set cab.s = cab.s ~ ('-' * ns.w[c]) ~ '  ' %}
+          {% endfor %}
+          RESUMEN: {{ filas | length }} permiso(s) de riesgo en {{ filas | map(attribute='Servidor') | unique | list | length }} servidor(es)
+
+          {{ cab.t | trim }}
+          {{ cab.s | trim }}
+          {% for r in filas %}
+          {% set l = namespace(t='') %}
+          {% for c in cols %}
+          {% set l.t = l.t ~ ('%-*s' | format(ns.w[c], r[c])) ~ '  ' %}
+          {% endfor %}
+          {{ l.t | trim }}
+          {% endfor %}
+      run_once: true
+
     - name: Guardar CSV en el controlador
       ansible.builtin.copy:
         content: "{{ reporte }}"
