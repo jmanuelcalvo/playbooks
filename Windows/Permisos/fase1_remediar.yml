@@ -1,0 +1,83 @@
+---
+- name: Fase 1 - Quitar permisos de riesgo (Share + NTFS)
+  hosts: windows
+  gather_facts: false
+
+  vars:
+    # false = solo simula | true = aplica los cambios
+    aplicar: false
+
+    # 'host' es el nombre en el inventario (ej. windows-pc01).
+    # 'nivel' es Share o NTFS. 'miembro' tal como sale en el reporte.
+    remediaciones:
+      - { host: windows-pc01, share: Prueba-Share, ruta: 'C:\Prueba-Share', nivel: Share, miembro: 'Everyone' }
+      - { host: windows-pc01, share: Prueba-Share, ruta: 'C:\Prueba-Share', nivel: NTFS,  miembro: 'Everyone' }
+
+    mis_share: "{{ remediaciones | selectattr('host', 'equalto', inventory_hostname) | selectattr('nivel', 'equalto', 'Share') | list }}"
+    mis_ntfs:  "{{ remediaciones | selectattr('host', 'equalto', inventory_hostname) | selectattr('nivel', 'equalto', 'NTFS')  | list }}"
+
+  tasks:
+    - name: Quitar permisos a nivel de share
+      ansible.windows.win_powershell:
+        parameters:
+          Share: "{{ item.share }}"
+          Miembro: "{{ item.miembro }}"
+          Aplicar: "{{ aplicar | bool }}"
+        script: |
+          param([string]$Share, [string]$Miembro, [string]$Aplicar)
+          $Ansible.Changed = $false
+          $acc = Get-SmbShareAccess -Name $Share | Where-Object { $_.AccountName -ieq $Miembro }
+          if ($acc) {
+            foreach ($a in $acc) {
+              if ($Aplicar -eq 'True') {
+                Revoke-SmbShareAccess -Name $Share -AccountName $Miembro -Force | Out-Null
+                "QUITADO   Share=$Share Miembro=$Miembro Permiso=$($a.AccessRight)"
+              } else {
+                "SIMULADO  Share=$Share Miembro=$Miembro Permiso=$($a.AccessRight)"
+              }
+            }
+            if ($Aplicar -eq 'True') { $Ansible.Changed = $true }
+          } else {
+            "SIN CAMBIO Share=$Share Miembro=$Miembro (no existe)"
+          }
+      loop: "{{ mis_share }}"
+      loop_control:
+        label: "{{ item.share }} / {{ item.miembro }}"
+      register: res_share
+
+    - name: Quitar permisos NTFS explícitos
+      ansible.windows.win_powershell:
+        parameters:
+          Ruta: "{{ item.ruta }}"
+          Miembro: "{{ item.miembro }}"
+          Aplicar: "{{ aplicar | bool }}"
+        script: |
+          param([string]$Ruta, [string]$Miembro, [string]$Aplicar)
+          $Ansible.Changed = $false
+          $acl = Get-Acl -LiteralPath $Ruta
+          $reglas = $acl.Access | Where-Object {
+            -not $_.IsInherited -and $_.IdentityReference.Value -ieq $Miembro
+          }
+          if ($reglas) {
+            foreach ($r in $reglas) {
+              $txt = "Ruta=$Ruta Miembro=$Miembro Permiso=$($r.FileSystemRights)"
+              if ($Aplicar -eq 'True') { [void]$acl.RemoveAccessRule($r); "QUITADO   $txt" }
+              else { "SIMULADO  $txt" }
+            }
+            if ($Aplicar -eq 'True') {
+              Set-Acl -LiteralPath $Ruta -AclObject $acl
+              $Ansible.Changed = $true
+            }
+          } else {
+            "SIN CAMBIO Ruta=$Ruta Miembro=$Miembro (sin reglas explicitas)"
+          }
+      loop: "{{ mis_ntfs }}"
+      loop_control:
+        label: "{{ item.ruta }} / {{ item.miembro }}"
+      register: res_ntfs
+
+    - name: Resumen
+      ansible.builtin.debug:
+        msg: >-
+          {{ (res_share.results | default([]) + res_ntfs.results | default([]))
+             | map(attribute='output') | flatten | list }}

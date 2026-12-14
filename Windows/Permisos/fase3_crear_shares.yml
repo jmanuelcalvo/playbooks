@@ -1,0 +1,31 @@
+---
+- name: Crear share de prueba
+  hosts: windows
+  gather_facts: false
+  tasks:
+    - name: Crear carpeta
+      ansible.windows.win_file:
+        path: C:\Prueba-Share
+        state: directory
+
+    - name: Crear share con Everyone
+      ansible.windows.win_share:
+        name: Prueba-Share
+        path: C:\Prueba-Share
+        full: Everyone
+
+    - name: Dar Everyone Modify en NTFS a la carpeta de prueba
+      ansible.windows.win_acl:
+        path: C:\Prueba-Share
+        user: Everyone
+        rights: Modify
+        type: allow
+        state: present
+
+    - name: Dar Authenticated Users Read en NTFS a la carpeta de prueba
+      ansible.windows.win_acl:
+        path: C:\Prueba-Share
+        user: Authenticated Users
+        rights: ReadAndExecute
+        type: allow
+        state: present

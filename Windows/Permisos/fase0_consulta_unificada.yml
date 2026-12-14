@@ -1,0 +1,90 @@
+---
+- name: Fase 2 - Consulta de permisos de una carpeta (solo lectura)
+  hosts: windows
+  gather_facts: false
+
+  vars:
+    # Survey: nombre del share (Shared) o ruta completa (D:\Datos\Shared)
+    carpeta: ""
+
+    miembros_riesgo:
+      - 'Everyone'
+      - 'Todos'
+      - '.*\\Authenticated Users'
+      - '.*\\Usuarios autenticados'
+      - '.*\\Domain Users'
+      - '.*\\Usuarios del dominio'
+    patron_riesgo: "(?i)^({{ miembros_riesgo | join('|') }})$"
+
+  tasks:
+    - name: Validar entrada
+      ansible.builtin.assert:
+        that:
+          - carpeta | trim | length > 0
+          - carpeta | trim | length < 260
+        fail_msg: "Debes indicar el nombre del share o la ruta de la carpeta."
+        quiet: true
+      run_once: true
+
+    - name: Consultar permisos de la carpeta
+      ansible.windows.win_powershell:
+        parameters:
+          Carpeta: "{{ carpeta | trim }}"
+        script: |
+          param([string]$Carpeta)
+          $Ansible.Changed = $false
+
+          $share = Get-SmbShare -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.Special -and ($_.Name -ieq $Carpeta -or $_.Path -ieq $Carpeta) } |
+            Select-Object -First 1
+
+          $ruta = $null
+          if ($share) { $ruta = $share.Path }
+          elseif (Test-Path -LiteralPath $Carpeta -PathType Container) { $ruta = $Carpeta }
+
+          if (-not $ruta) {
+            [pscustomobject]@{ Estado = 'NO_ENCONTRADA'; Ruta = ''; Share = ''; Nivel = ''; Miembro = ''; Tipo = ''; Permiso = ''; Heredado = '' }
+          } else {
+            $nombre = if ($share) { $share.Name } else { '(sin share)' }
+
+            if ($share) {
+              Get-SmbShareAccess -Name $share.Name | ForEach-Object {
+                [pscustomobject]@{
+                  Estado = 'OK'; Ruta = $ruta; Share = $nombre; Nivel = 'Share'
+                  Miembro = [string]$_.AccountName; Tipo = [string]$_.AccessControlType
+                  Permiso = [string]$_.AccessRight; Heredado = ''
+                }
+              }
+            }
+
+            (Get-Acl -LiteralPath $ruta).Access | ForEach-Object {
+              [pscustomobject]@{
+                Estado = 'OK'; Ruta = $ruta; Share = $nombre; Nivel = 'NTFS'
+                Miembro = [string]$_.IdentityReference; Tipo = [string]$_.AccessControlType
+                Permiso = [string]$_.FileSystemRights; Heredado = [string]$_.IsInherited
+              }
+            }
+          }
+      register: consulta
+
+    - name: Armar reporte legible
+      ansible.builtin.set_fact:
+        reporte: |
+          CONSULTA DE PERMISOS - Carpeta: {{ carpeta | trim }}
+          {% for h in ansible_play_hosts %}
+
+          === {{ h }} ===
+          {% for r in hostvars[h].consulta.output | default([]) %}
+          {% if r.Estado == 'NO_ENCONTRADA' %}
+            No se encontro la carpeta en este servidor.
+          {% else %}
+            {{ '%-5s' | format(r.Nivel) }} | {{ r.Miembro }} | {{ r.Tipo }} | {{ r.Permiso }}{{ ' | Heredado: ' ~ r.Heredado if r.Nivel == 'NTFS' else '' }}{{ '   <-- RIESGO' if r.Miembro is match(patron_riesgo) else '' }}
+          {% endif %}
+          {% endfor %}
+          {% endfor %}
+      run_once: true
+
+    - name: Mostrar resultado
+      ansible.builtin.debug:
+        msg: "{{ reporte.splitlines() }}"
+      run_once: true
