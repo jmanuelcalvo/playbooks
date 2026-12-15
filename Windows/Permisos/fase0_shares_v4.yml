@@ -79,10 +79,6 @@
         msg: "{{ reporte.splitlines() }}"
       run_once: true
 
-    - name: Mostrar reporte en pantalla
-      ansible.builtin.debug:
-        msg: "{{ tabla }}"
-      run_once: true
 
     - name: Armar tabla legible para pantalla
       ansible.builtin.set_fact:
@@ -109,6 +105,11 @@
           {% endfor %}
           {{ l.t | trim }}
           {% endfor %}
+      run_once: true
+
+    - name: Mostrar reporte en pantalla
+      ansible.builtin.debug:
+        msg: "{{ tabla }}"
       run_once: true
 
     - name: Guardar CSV en el controlador
