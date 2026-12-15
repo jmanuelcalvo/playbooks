@@ -1,0 +1,100 @@
+---
+- name: Fase 1 - Quitar permisos de Everyone (Share + NTFS)
+  hosts: windows
+  gather_facts: false
+
+  vars:
+    # Survey: nombre(s) de share separados por coma, o * para todos
+    shares: "Jmanuel,Chucho"
+    # Survey: Share, NTFS o Share,NTFS
+    niveles: "Share,NTFS"
+    # false = solo simula | true = aplica los cambios
+    aplicar: false
+    # Obligatorio en true si shares es *
+    confirmar_todos: false
+
+    miembros_quitar:
+      - 'Everyone'
+      - 'Todos'
+
+    patron_quitar: "(?i)^({{ miembros_quitar | join('|') }})$"
+    lista_shares: "{{ shares.split(',') | map('trim') | reject('equalto', '') | list }}"
+
+  tasks:
+    - name: Validar entrada
+      ansible.builtin.assert:
+        that:
+          - lista_shares | length > 0
+          - not (aplicar | bool) or ('*' not in lista_shares) or (confirmar_todos | bool)
+        fail_msg: "Indica al menos un share. Si usas * con aplicar=true, confirmar_todos debe ser true."
+        quiet: true
+      run_once: true
+
+    - name: Quitar permisos de riesgo
+      ansible.windows.win_powershell:
+        parameters:
+          Shares: "{{ lista_shares | join(',') }}"
+          Niveles: "{{ niveles }}"
+          Patron: "{{ patron_quitar }}"
+          Aplicar: "{{ aplicar | bool }}"
+        script: |
+          param([string]$Shares, [string]$Niveles, [string]$Patron, [string]$Aplicar)
+          $Ansible.Changed = $false
+          $go    = ($Aplicar -eq 'True')
+          $lista = $Shares  -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $niv   = $Niveles -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $total = 0
+
+          $objetivo = Get-SmbShare | Where-Object {
+            -not $_.Special -and ($lista -contains '*' -or $lista -contains $_.Name)
+          }
+
+          if (-not $objetivo) { "AVISO | $env:COMPUTERNAME | no hay shares que coincidan con: $Shares" }
+
+          foreach ($s in $objetivo) {
+
+            # --- Nivel Share ---
+            if ($niv -contains 'Share') {
+              $acc = Get-SmbShareAccess -Name $s.Name | Where-Object { $_.AccountName -match $Patron }
+              foreach ($a in $acc) {
+                $total++
+                if ($go) {
+                  Revoke-SmbShareAccess -Name $s.Name -AccountName $a.AccountName -Force | Out-Null
+                  $Ansible.Changed = $true
+                  $e = 'QUITADO '
+                } else { $e = 'SIMULADO' }
+                "$e | $env:COMPUTERNAME | $($s.Name) | Share | $($a.AccountName) | $($a.AccessRight)"
+              }
+            }
+
+            # --- Nivel NTFS ---
+            if ($niv -contains 'NTFS' -and $s.Path -and (Test-Path -LiteralPath $s.Path)) {
+              $acl = Get-Acl -LiteralPath $s.Path
+              $coinc = $acl.Access | Where-Object { $_.IdentityReference.Value -match $Patron }
+              $cambio = $false
+              foreach ($r in $coinc) {
+                $total++
+                if ($r.IsInherited) {
+                  "OMITIDO  | $env:COMPUTERNAME | $($s.Name) | NTFS | $($r.IdentityReference) | $($r.FileSystemRights) (heredado)"
+                  continue
+                }
+                if ($go) {
+                  [void]$acl.RemoveAccessRule($r)
+                  $cambio = $true
+                  $e = 'QUITADO '
+                } else { $e = 'SIMULADO' }
+                "$e | $env:COMPUTERNAME | $($s.Name) | NTFS | $($r.IdentityReference) | $($r.FileSystemRights)"
+              }
+              if ($cambio) {
+                Set-Acl -LiteralPath $s.Path -AclObject $acl
+                $Ansible.Changed = $true
+              }
+            }
+          }
+
+          if ($total -eq 0 -and $objetivo) { "SIN HALLAZGOS | $env:COMPUTERNAME | nada que quitar en: $Shares" }
+      register: res
+
+    - name: Resultado
+      ansible.builtin.debug:
+        msg: "{{ res.output }}"

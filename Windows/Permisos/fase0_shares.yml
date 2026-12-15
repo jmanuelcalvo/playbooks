@@ -1,0 +1,26 @@
+---
+- name: Fase 0 - Identificar shares con permisos Everyone
+  hosts: windows
+  gather_facts: false
+
+  tasks:
+    - name: Obtener shares y permisos de share
+      ansible.windows.win_powershell:
+        script: |
+          Get-SmbShare | Where-Object { -not $_.Special } | ForEach-Object {
+            $share = $_
+            Get-SmbShareAccess -Name $share.Name | ForEach-Object {
+              [pscustomobject]@{
+                ShareName = $share.Name
+                Ruta      = $share.Path
+                Miembro   = $_.AccountName
+                Tipo      = $_.AccessControlType
+                Permiso   = $_.AccessRight
+              }
+            }
+          }
+      register: shares_raw
+
+    - name: Ver resultado crudo
+      ansible.builtin.debug:
+        var: shares_raw.output

@@ -1,0 +1,191 @@
+---
+- name: Fase 0 - Identificar shares con miembros de riesgo (Share + NTFS)
+  hosts: windows
+  gather_facts: false
+
+  vars:
+    # Carpeta donde se guardan los archivos en el controlador
+    dir_reporte: "."
+
+    # Opcional: si defines correo_destino (por ejemplo en el Survey), se envia el HTML adjunto
+    correo_destino: ""
+    smtp_host: "localhost"
+    smtp_from: "ansible@localhost"
+
+    miembros_riesgo:
+      - 'Everyone'
+      - 'Todos'
+      - '.*\\Authenticated Users'
+      - '.*\\Usuarios autenticados'
+      - '.*\\Domain Users'
+      - '.*\\Usuarios del dominio'
+      # - '.*\\Users'
+      # - '.*\\Usuarios'
+
+    patron_riesgo: "(?i)^({{ miembros_riesgo | join('|') }})$"
+
+  tasks:
+    - name: Obtener permisos de share y NTFS
+      ansible.windows.win_powershell:
+        script: |
+          Get-SmbShare | Where-Object { -not $_.Special } | ForEach-Object {
+            $share = $_
+
+            # --- Permisos del share ---
+            Get-SmbShareAccess -Name $share.Name | ForEach-Object {
+              [pscustomobject]@{
+                Servidor    = $env:COMPUTERNAME
+                ShareName   = $share.Name
+                Ruta        = $share.Path
+                Nivel       = 'Share'
+                Miembro     = [string]$_.AccountName
+                Tipo        = [string]$_.AccessControlType
+                Permiso     = [string]$_.AccessRight
+                AplicaA     = ''
+                Heredado    = ''
+                Propietario = ''
+              }
+            }
+
+            # --- Permisos NTFS de la carpeta ---
+            if ($share.Path -and (Test-Path -LiteralPath $share.Path)) {
+              $acl = Get-Acl -LiteralPath $share.Path
+              $acl.Access | ForEach-Object {
+                [pscustomobject]@{
+                  Servidor    = $env:COMPUTERNAME
+                  ShareName   = $share.Name
+                  Ruta        = $share.Path
+                  Nivel       = 'NTFS'
+                  Miembro     = [string]$_.IdentityReference
+                  Tipo        = [string]$_.AccessControlType
+                  Permiso     = [string]$_.FileSystemRights
+                  AplicaA     = "$($_.InheritanceFlags) / $($_.PropagationFlags)"
+                  Heredado    = [string]$_.IsInherited
+                  Propietario = [string]$acl.Owner
+                }
+              }
+            }
+          }
+      register: shares_raw
+
+    - name: Filtrar miembros de riesgo (solo permisos que conceden acceso)
+      ansible.builtin.set_fact:
+        hallazgos: "{{ shares_raw.output | selectattr('Miembro', 'match', patron_riesgo) | selectattr('Tipo', 'equalto', 'Allow') | list }}"
+
+    - name: Consolidar hallazgos y fecha del reporte
+      ansible.builtin.set_fact:
+        todos: "{{ ansible_play_hosts | map('extract', hostvars, 'hallazgos') | flatten }}"
+        fecha: "{{ now().strftime('%Y-%m-%d_%H%M') }}"
+      run_once: true
+
+    - name: Armar CSV
+      ansible.builtin.set_fact:
+        reporte: |
+          Servidor,ShareName,Ruta,Nivel,Miembro,Tipo,Permiso,AplicaA,Heredado,Propietario
+          {% for r in todos %}
+          "{{ r.Servidor }}","{{ r.ShareName }}","{{ r.Ruta }}","{{ r.Nivel }}","{{ r.Miembro }}","{{ r.Tipo }}","{{ r.Permiso }}","{{ r.AplicaA }}","{{ r.Heredado }}","{{ r.Propietario }}"
+          {% endfor %}
+      run_once: true
+
+    - name: Armar HTML
+      ansible.builtin.set_fact:
+        html: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+          <meta charset="utf-8">
+          <title>Reporte de permisos de riesgo {{ fecha }}</title>
+          <style>
+          body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}
+          h1{margin-bottom:4px}
+          .meta{color:#666;margin-bottom:12px}
+          .leyenda{margin:0 0 16px 0;padding:10px 14px;border:1px solid #ddd;border-radius:6px;background:#fafafa;font-size:13px}
+          .leyenda b{display:block;margin-bottom:6px}
+          .leyenda span.it{display:inline-block;margin-right:22px}
+          .sw{display:inline-block;width:14px;height:14px;border:1px solid #bbb;vertical-align:middle;margin-right:6px}
+          .sw.e{background:#fde8e8}
+          .sw.a{background:#fff4d6}
+          .sw.z{background:#faf3ef}
+          table{border-collapse:collapse;width:100%;font-size:13px}
+          th{background:#c8501e;color:#fff;text-align:left;padding:8px;position:sticky;top:0}
+          td{padding:6px 8px;border-bottom:1px solid #ddd}
+          tr:nth-child(even){background:#faf3ef}
+          tr.e td{background:#fde8e8;font-weight:600}
+          tr.a td{background:#fff4d6}
+          tr.h td{color:#777;font-style:italic}
+          </style>
+          </head>
+          <body>
+          <h1>Reporte de permisos de riesgo</h1>
+          <div class="meta">Generado: {{ fecha }} &middot; {{ todos | length }} permiso(s) en {{ todos | map(attribute='Servidor') | unique | list | length }} servidor(es).</div>
+          <div class="leyenda">
+          <b>Leyenda</b>
+          <span class="it"><span class="sw e"></span><strong>Rojo:</strong> Everyone / Todos (acceso abierto a cualquiera)</span>
+          <span class="it"><span class="sw a"></span><strong>Amarillo:</strong> Authenticated Users / Domain Users (acceso amplio)</span>
+          <span class="it"><em style="color:#777">Gris cursiva:</em> permiso heredado (se corrige en la carpeta padre)</span>
+          <span class="it"><span class="sw z"></span>Beige alterno: solo separa filas</span>
+          <br><br>
+          <strong>Nivel:</strong> Share = permiso del recurso compartido; NTFS = permiso de la carpeta en disco. El acceso efectivo es el m&aacute;s restrictivo de los dos.
+          </div>
+          <table>
+          <thead><tr><th>Servidor</th><th>ShareName</th><th>Ruta</th><th>Nivel</th><th>Miembro</th><th>Tipo</th><th>Permiso</th><th>AplicaA</th><th>Heredado</th><th>Propietario</th></tr></thead>
+          <tbody>
+          {% for r in todos %}
+          {% set m = r.Miembro | lower %}
+          {% set cls = ('e' if m in ['everyone', 'todos'] else ('a' if m.split('\\')[-1] in ['authenticated users', 'usuarios autenticados', 'domain users', 'usuarios del dominio'] else '')) ~ (' h' if r.Heredado == 'True' else '') %}
+          <tr class="{{ cls }}"><td>{{ r.Servidor | e }}</td><td>{{ r.ShareName | e }}</td><td>{{ r.Ruta | e }}</td><td>{{ r.Nivel | e }}</td><td>{{ r.Miembro | e }}</td><td>{{ r.Tipo | e }}</td><td>{{ r.Permiso | e }}</td><td>{{ r.AplicaA | e }}</td><td>{{ r.Heredado | e }}</td><td>{{ r.Propietario | e }}</td></tr>
+          {% endfor %}
+          </tbody>
+          </table>
+          </body>
+          </html>
+      run_once: true
+
+    - name: Armar resumen legible para pantalla
+      ansible.builtin.set_fact:
+        tabla: |
+          {% set ns = namespace(last='') %}
+          RESUMEN: {{ todos | length }} permiso(s) de riesgo en {{ todos | map(attribute='Servidor') | unique | list | length }} servidor(es)
+          {% for r in todos %}
+          {% set clave = r.Servidor ~ ' | ' ~ r.ShareName ~ ' | ' ~ r.Ruta %}
+          {% if clave != ns.last %}
+          === {{ clave }}
+          {% set ns.last = clave %}
+          {% endif %}
+            {{ '%-5s' | format(r.Nivel) }} {{ r.Miembro }} | {{ r.Tipo }} | {{ r.Permiso }}
+          {% endfor %}
+      run_once: true
+
+    - name: Mostrar reporte en pantalla
+      ansible.builtin.debug:
+        msg: "{{ tabla.splitlines() }}"
+      run_once: true
+
+    - name: Guardar CSV con fecha
+      ansible.builtin.copy:
+        content: "{{ reporte }}"
+        dest: "{{ dir_reporte }}/reporte_riesgo_{{ fecha }}.csv"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Guardar HTML con fecha
+      ansible.builtin.copy:
+        content: "{{ html }}"
+        dest: "{{ dir_reporte }}/reporte_riesgo_{{ fecha }}.html"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Enviar HTML y CSV por correo (solo si se indico correo_destino)
+      community.general.mail:
+        host: "{{ smtp_host }}"
+        port: 25
+        from: "{{ smtp_from }}"
+        to: "{{ correo_destino }}"
+        subject: "Reporte de permisos de riesgo {{ fecha }}"
+        body: "Adjunto el reporte de permisos de riesgo generado el {{ fecha }}."
+        attach:
+          - "{{ dir_reporte }}/reporte_riesgo_{{ fecha }}.html"
+          - "{{ dir_reporte }}/reporte_riesgo_{{ fecha }}.csv"
+      delegate_to: localhost
+      run_once: true
+      when: correo_destino | default('') | length > 0

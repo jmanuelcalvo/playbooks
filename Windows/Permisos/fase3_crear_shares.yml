@@ -5,18 +5,18 @@
   tasks:
     - name: Crear carpeta
       ansible.windows.win_file:
-        path: C:\Prueba-Share
+        path: C:\Docu-sign
         state: directory
 
     - name: Crear share con Everyone
       ansible.windows.win_share:
-        name: Prueba-Share
-        path: C:\Prueba-Share
+        name: Docu-sign
+        path: C:\Docu-sign
         full: Everyone
 
     - name: Dar Everyone Modify en NTFS a la carpeta de prueba
       ansible.windows.win_acl:
-        path: C:\Prueba-Share
+        path: C:\Docu-sign
         user: Everyone
         rights: Modify
         type: allow
@@ -24,7 +24,7 @@
 
     - name: Dar Authenticated Users Read en NTFS a la carpeta de prueba
       ansible.windows.win_acl:
-        path: C:\Prueba-Share
+        path: C:\Docu-sign
         user: Authenticated Users
         rights: ReadAndExecute
         type: allow
