@@ -1,31 +1,40 @@
 ---
-- name: Crear share de prueba
-  hosts: windows
+- name: Crear shares de prueba
+  hosts: all
   gather_facts: false
+
+  vars:
+    nombres: "Docu-sign"
+    lista: "{{ nombres.split(',') | map('trim') | list }}"
+
   tasks:
     - name: Crear carpeta
       ansible.windows.win_file:
-        path: C:\Docu-sign
+        path: "C:\\{{ item }}"
         state: directory
+      loop: "{{ lista }}"
 
     - name: Crear share con Everyone
       ansible.windows.win_share:
-        name: Docu-sign
-        path: C:\Docu-sign
+        name: "{{ item }}"
+        path: "C:\\{{ item }}"
         full: Everyone
+      loop: "{{ lista }}"
 
-    - name: Dar Everyone Modify en NTFS a la carpeta de prueba
+    - name: Dar Everyone Modify en NTFS
       ansible.windows.win_acl:
-        path: C:\Docu-sign
+        path: "C:\\{{ item }}"
         user: Everyone
         rights: Modify
         type: allow
         state: present
+      loop: "{{ lista }}"
 
-    - name: Dar Authenticated Users Read en NTFS a la carpeta de prueba
+    - name: Dar Authenticated Users Read en NTFS
       ansible.windows.win_acl:
-        path: C:\Docu-sign
+        path: "C:\\{{ item }}"
         user: Authenticated Users
         rights: ReadAndExecute
         type: allow
         state: present
+      loop: "{{ lista }}"
