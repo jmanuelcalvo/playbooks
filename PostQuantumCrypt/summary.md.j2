@@ -1,0 +1,33 @@
+# Reporte Consolidado CBOM & PQC Readiness
+**Fecha de escaneo:** {{ ansible_date_time.iso8601 }} | **Total de nodos:** {{ all_hosts_cbom | length }}
+
+| Host | OS | Política RHEL | OpenSSL | SSH PQC Híbrido | Alertas Débiles (Legacy) | Alertas Cuánticas (PQC) |
+|---|---|---|---|---|---|---|
+{% for h in all_hosts_cbom -%}
+
+| {{ h.hostname }} ({{ h.ip_address }}) | {{ h.os }} | {{ h.crypto_policy }} | {{ h.openssl.split('(')[0] | trim }} | {{ 'SI' if h.pqc_ready_ssh else 'NO' }} | {{ h.legacy_weak_findings | length }} | {{ h.quantum_vulnerable_findings | length }} |
+{% endfor %}
+
+## Detalle de Hallazgos por Nodo
+{% for h in all_hosts_cbom %}
+### {{ h.hostname }}
+* **FIPS:** {{ h.fips_status }}
+* **Puertos criptográficos activos:** {{ h.listening_services | join(', ') if h.listening_services else 'Ninguno detectado' }}
+* **Certificados X.509:**
+{% if h.certificates | length > 0 %}
+{% for c in h.certificates %}
+  * {{ c }}
+{% endfor %}
+{% else %}
+  * Ninguno detectado
+{% endif %}
+* **Algoritmos débiles encontrados:**
+{% if h.legacy_weak_findings | length > 0 %}
+{% for w in h.legacy_weak_findings %}
+  * {{ w }}
+{% endfor %}
+{% else %}
+  * Ninguno
+{% endif %}
+{% endfor %}
+

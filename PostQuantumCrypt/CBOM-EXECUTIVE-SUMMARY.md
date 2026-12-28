@@ -1,11 +1,9 @@
 # Reporte Consolidado CBOM & PQC Readiness
-**Fecha de escaneo:** 2026-12-28T16:32:43Z | **Total de nodos:** 2
+**Fecha de escaneo:** 2026-12-28T16:44:45Z | **Total de nodos:** 2
 
 | Host | OS | Política RHEL | OpenSSL | SSH PQC Híbrido | Alertas Débiles (Legacy) | Alertas Cuánticas (PQC) |
 |---|---|---|---|---|---|---|
-
 | node1 (192.168.0.14) | RedHat 9.4 | LEGACY | OpenSSL 3.0.7 1 Nov 2022 | NO | 4 | 4 |
-
 | aap27 (192.168.0.11) | RedHat 10.2 | DEFAULT | OpenSSL 3.5.5 27 Jan 2026 | SI | 1 | 2 |
 
 ## Detalle de Hallazgos por Nodo
