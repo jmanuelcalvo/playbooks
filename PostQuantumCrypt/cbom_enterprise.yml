@@ -1,0 +1,214 @@
+---
+- name: Collect Enriched CBOM & Optional PQC SSH Hardening
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    scan_timestamp: "{{ lookup('pipe', 'date +%Y%m%d-%H%M') }}"
+    cbom_output_dir: "./cbom_reports"
+    legacy_weak_regex: "(?i)(rc4|3des|des|md5|sha1|tlsv1\\.0|tlsv1\\.1|ssh-rsa|diffie-hellman-group1-)"
+    quantum_vulnerable_regex: "(?i)(rsa|ecdsa|ecdh|curve25519|diffie-hellman)"
+    enable_pqc_hardening: false
+
+  tasks:
+    - name: 1. Check OpenSSL runtime & FIPS status
+      ansible.builtin.shell: |
+        openssl_v=$(openssl version 2>/dev/null || echo "none")
+        if [ -f /proc/sys/crypto/fips_enabled ]; then
+          fips_val=$(cat /proc/sys/crypto/fips_enabled)
+          if [ "$fips_val" = "1" ]; then
+            fips_mode="FIPS mode is enabled (kernel fips=1)"
+          else
+            fips_mode="FIPS mode is disabled (kernel fips=0)"
+          fi
+        else
+          fips_mode="FIPS check unavailable"
+        fi
+        echo "$openssl_v|$fips_mode"
+      register: sys_crypto_info
+      changed_when: false
+
+
+
+    - name: 2. Check active RHEL system-wide crypto policy
+      ansible.builtin.command: update-crypto-policies --show
+      register: crypto_policy
+      changed_when: false
+      failed_when: false
+
+    - name: 3. Check OpenSSH version & active crypto configuration
+      ansible.builtin.shell: |
+        ssh -V 2>&1
+        /usr/sbin/sshd -T 2>/dev/null | grep -E '^(ciphers|kexalgorithms|macs|hostkeyalgorithms) ' || true
+      register: sshd_crypto
+      changed_when: false
+
+    - name: 4. Optional - Enable Post-Quantum Hybrid KEX in OpenSSH (if supported)
+      when: enable_pqc_hardening | bool
+      block:
+        - name: Check if OpenSSH supports ML-KEM or sntrup761 hybrid KEX
+          ansible.builtin.shell: |
+            ssh -Q kex | grep -E '(mlkem768x25519|sntrup761x25519)' || true
+          register: supported_pqc_kex
+          changed_when: false
+
+        - name: Configure PQC Hybrid KEX drop-in for sshd
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/99-pqc-hardening.conf
+            mode: "0600"
+            content: |
+              # Habilita intercambio de llaves hibrido Post-Cuantico + elimina hmac-sha1
+              KexAlgorithms {{ (supported_pqc_kex.stdout_lines + ['curve25519-sha256', 'ecdh-sha2-nistp384']) | join(',') }}
+              MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+            validate: "/usr/sbin/sshd -t -f %s"
+          when: supported_pqc_kex.stdout_lines | length > 0
+          notify: Reload sshd
+
+    - name: 5. Inspect X.509 certificates (Algorithm, Key Size, SigAlg, Expiration)
+      ansible.builtin.shell: |
+        find /etc/pki/tls/certs /etc/ssl/certs -maxdepth 2 \( -type f -o -type l \) \( -name '*.pem' -o -name '*.crt' \) ! -name 'ca-bundle*' 2>/dev/null | head -n 50 | while read -r cert; do
+          subj=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null | sed 's/^subject=//')
+          alg=$(openssl x509 -in "$cert" -noout -text 2>/dev/null | awk '/Public Key Algorithm:/ {print $4}')
+          bits=$(openssl x509 -in "$cert" -noout -text 2>/dev/null | awk '/Public-Key:/ {print $2}' | tr -d '()')
+          sig=$(openssl x509 -in "$cert" -noout -text 2>/dev/null | awk '/Signature Algorithm:/ {print $3; exit}')
+          exp=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+          [ -n "$alg" ] && printf '%s|%s|%s|%s|%s|%s\n' "$cert" "$subj" "$alg" "$bits" "$sig" "$exp"
+        done
+      register: cert_inventory
+      changed_when: false
+
+    - name: 6. Detect active TLS/HTTPS listening ports on host
+      ansible.builtin.shell: |
+        ss -tlnp 2>/dev/null | grep -E ':(443|8443|636|993|995|465|22)\b' | awk '{print $4 " -> " $6}' || true
+      register: listening_ports
+      changed_when: false
+
+    - name: 7. Parse and classify CBOM findings per host
+      ansible.builtin.set_fact:
+        host_cbom:
+          hostname: "{{ inventory_hostname }}"
+          ip_address: "{{ ansible_default_ipv4.address | default('unknown') }}"
+          os: "{{ ansible_distribution | default('unknown') }} {{ ansible_distribution_version | default('') }}"
+          openssl: "{{ sys_crypto_info.stdout.split('|')[0] | trim }}"
+          fips_status: "{{ sys_crypto_info.stdout.split('|')[1] | trim }}"
+          crypto_policy: "{{ crypto_policy.stdout | default('unknown') | trim }}"
+          ssh_version: "{{ sshd_crypto.stdout_lines[0] | default('unknown') }}"
+          sshd_crypto: "{{ sshd_crypto.stdout_lines[1:] }}"
+          certificates: "{{ cert_inventory.stdout_lines }}"
+          listening_services: "{{ listening_ports.stdout_lines }}"
+          pqc_ready_ssh: "{{ (sshd_crypto.stdout | regex_search('(?i)(mlkem|sntrup761)')) is not none }}"
+          legacy_weak_findings: >-
+            {{
+              (sshd_crypto.stdout_lines[1:] + cert_inventory.stdout_lines)
+              | select('search', legacy_weak_regex)
+              | list
+            }}
+          quantum_vulnerable_findings: >-
+            {{
+              (sshd_crypto.stdout_lines[1:] + cert_inventory.stdout_lines)
+              | select('search', quantum_vulnerable_regex)
+              | list
+            }}
+
+    - name: 8. Ensure local CBOM output directory exists
+      ansible.builtin.file:
+        path: "{{ cbom_output_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: 9. Write individual CycloneDX 1.6 CBOM JSON per host
+      ansible.builtin.copy:
+        dest: "{{ cbom_output_dir }}/CBOM-{{ inventory_hostname }}-{{ scan_timestamp }}.json"
+        mode: "0644"
+        content: |
+          {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "serialNumber": "urn:uuid:{{ inventory_hostname | to_uuid }}",
+            "version": 1,
+            "metadata": {
+              "timestamp": "{{ ansible_date_time.iso8601 }}",
+              "properties": [
+                { "name": "ansible.host", "value": "{{ host_cbom.hostname }}" },
+                { "name": "ansible.ip", "value": "{{ host_cbom.ip_address }}" },
+                { "name": "ansible.os", "value": "{{ host_cbom.os }}" },
+                { "name": "crypto.openssl", "value": "{{ host_cbom.openssl }}" },
+                { "name": "crypto.fips", "value": "{{ host_cbom.fips_status }}" },
+                { "name": "rhel.crypto_policy", "value": "{{ host_cbom.crypto_policy }}" },
+                { "name": "pqc.ssh_hybrid_active", "value": "{{ host_cbom.pqc_ready_ssh }}" },
+                { "name": "risk.legacy_weak_count", "value": "{{ host_cbom.legacy_weak_findings | length }}" },
+                { "name": "risk.quantum_vulnerable_count", "value": "{{ host_cbom.quantum_vulnerable_findings | length }}" }
+              ]
+            },
+            "components": [
+              {
+                "type": "cryptographic-asset",
+                "name": "sshd-crypto-config",
+                "version": "{{ host_cbom.ssh_version }}",
+                "cryptoProperties": {
+                  "assetType": "protocol",
+                  "lines": {{ host_cbom.sshd_crypto | to_json }}
+                }
+              },
+              {
+                "type": "cryptographic-asset",
+                "name": "x509-certificates",
+                "cryptoProperties": {
+                  "assetType": "certificate",
+                  "format": "path|subject|keyAlg|keyBits|sigAlg|notAfter",
+                  "entries": {{ host_cbom.certificates | to_json }}
+                }
+              },
+              {
+                "type": "cryptographic-asset",
+                "name": "network-tls-listeners",
+                "cryptoProperties": {
+                  "assetType": "related-crypto-material",
+                  "listeners": {{ host_cbom.listening_services | to_json }}
+                }
+              }
+            ],
+            "vulnerabilities": [
+              {
+                "id": "CBOM-LEGACY-CRYPTO",
+                "description": "Algoritmos obsoletos o debiles detectados (ej. SHA-1, RC4, MD5)",
+                "affects": {{ host_cbom.legacy_weak_findings | to_json }}
+              },
+              {
+                "id": "CBOM-QUANTUM-VULNERABLE",
+                "description": "Algoritmos clasicos vulnerables a computacion cuantica (RSA, ECDSA, ECDH)",
+                "affects": {{ host_cbom.quantum_vulnerable_findings | to_json }}
+              }
+            ]
+          }
+      delegate_to: localhost
+      become: false
+
+    - name: 10. Aggregate all hosts CBOM data
+      ansible.builtin.set_fact:
+        all_hosts_cbom: "{{ ansible_play_hosts_all | map('extract', hostvars, 'host_cbom') | list }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: 11. Write consolidated JSON report
+      ansible.builtin.copy:
+        dest: "{{ cbom_output_dir }}/CBOM-CONSOLIDATED-{{ scan_timestamp }}.json"
+        mode: "0644"
+        content: "{{ {'generated_at': ansible_date_time.iso8601, 'total_hosts': all_hosts_cbom | length, 'hosts': all_hosts_cbom} | to_nice_json }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: 12. Write human-readable Markdown summary report
+      ansible.builtin.template:
+        src: "./summary.md.j2"
+        dest: "{{ cbom_output_dir }}/CBOM-EXECUTIVE-SUMMARY-{{ scan_timestamp }}.md"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
